@@ -85,7 +85,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y \
             libgtk-3-dev libsdl2-dev libnotify-dev libgl1-mesa-dev libglu1-mesa-dev \
-            libsm6 libxtst6 xvfb
+            libsm6 libxtst6 xvfb \
+            adwaita-icon-theme gnome-themes-extra gsettings-desktop-schemas \
+            dconf-gsettings-backend librsvg2-common
 
       - name: Install Python dependencies (Linux)
         if: runner.os == 'Linux'
@@ -187,7 +189,7 @@ jobs:
             exit 1
           }
 
-            - name: Smoke test (Linux, headless X server)
+      - name: Smoke test (Linux, headless X server)
         if: runner.os == 'Linux'
         env:
           GTK_MODULES: ""            # don't load system GTK modules (appmenu, canberra...) into the bundled GTK
@@ -197,6 +199,7 @@ jobs:
           NO_AT_BRIDGE: "1"          # no accessibility bus on the runner
           LIBGL_ALWAYS_SOFTWARE: "1"
         run: |
+          ldd "dist/${APP_NAME}" | grep -i gtk || true
           xvfb-run -a -s "-screen 0 1280x1024x24" "dist/${APP_NAME}" > smoke.log 2>&1 &
           pid=$!
           sleep 20

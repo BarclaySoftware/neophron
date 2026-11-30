@@ -74,7 +74,7 @@ except Exception:
     _pyttsx3 = None
 
 APP_NAME = "Neophron"
-APP_VERSION = "1.0.13"
+APP_VERSION = "v1.0.142"
 NATIVE_EXT = ".neox"
 NATIVE_EXTS = (".neox")
 TB_ICON = 16
