@@ -187,10 +187,17 @@ jobs:
             exit 1
           }
 
-      - name: Smoke test (Linux, headless X server)
+            - name: Smoke test (Linux, headless X server)
         if: runner.os == 'Linux'
+        env:
+          GTK_MODULES: ""            # don't load system GTK modules (appmenu, canberra...) into the bundled GTK
+          GTK_PATH: ""
+          GTK_THEME: Adwaita         # avoid loading a system theme engine
+          GDK_BACKEND: x11
+          NO_AT_BRIDGE: "1"          # no accessibility bus on the runner
+          LIBGL_ALWAYS_SOFTWARE: "1"
         run: |
-          xvfb-run -a "dist/${APP_NAME}" > smoke.log 2>&1 &
+          xvfb-run -a -s "-screen 0 1280x1024x24" "dist/${APP_NAME}" > smoke.log 2>&1 &
           pid=$!
           sleep 20
           if kill -0 "$pid" 2>/dev/null; then
