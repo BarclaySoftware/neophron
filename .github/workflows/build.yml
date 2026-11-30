@@ -1,0 +1,266 @@
+name: Build Neophron (Windows + macOS + Linux)
+
+on:
+  push:
+    tags: ["v*"]            # e.g. git tag v1.1.0 && git push origin v1.1.0  -> build + GitHub Release
+  workflow_dispatch:         # manual run from the Actions tab (builds only, no release)
+
+permissions:
+  contents: read
+
+env:
+  PYTHON_VERSION: "3.11"
+  APP_NAME: Neophron
+  # Optional packages main.py / scriptcore.py / scriptimport.py import inside try/except.
+  # neophron.spec only bundles them if they are installed at build time.
+  OPTIONAL_PKGS: "spylls cryptography pdfplumber pypdf pyttsx3"
+
+jobs:
+  build:
+    name: Build ${{ matrix.label }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Windows x64
+            os: windows-latest
+            archive: Neophron-windows-x64.exe
+          - label: Linux x64
+            os: ubuntu-22.04          # 22.04 = older glibc (2.35) so the binary runs on more distros
+            archive: Neophron-linux-x64.tar.gz
+          - label: macOS Apple Silicon
+            os: macos-latest          # arm64
+            archive: Neophron-macos-arm64.zip
+          - label: macOS Intel
+            os: macos-15-intel        # x86_64
+            archive: Neophron-macos-intel.zip
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Check repository layout
+        shell: bash
+        run: |
+          set -e
+          for f in main.py scriptcore.py scriptimport.py scriptexport.py neophron.spec; do
+            test -f "$f" || { echo "::error::Missing required file: $f"; exit 1; }
+          done
+          for d in fonts icons; do
+            test -d "$d" || echo "::warning::Folder '$d/' not found in the repo - the app will fall back to built-in resources"
+          done
+          ls -la
+
+      # ------------------------------------------------------------------ Windows
+      - name: Install Python dependencies (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip setuptools wheel
+          pip install --only-binary=wxPython wxPython
+          pip install pyinstaller fonttools pillow ${{ env.OPTIONAL_PKGS }}
+
+      - name: Create Windows icon (.ico)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          if [ -f icons/app.png ]; then
+            python -c "from PIL import Image; Image.open('icons/app.png').convert('RGBA').save('icons/app.ico', sizes=[(256,256),(128,128),(64,64),(48,48),(32,32),(16,16)])"
+            ls -la icons/app.ico
+          else
+            echo "::warning::icons/app.png not found - building without a custom app icon"
+          fi
+
+      # ------------------------------------------------------------------ Linux
+      - name: Install system libraries (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libgtk-3-dev libsdl2-dev libnotify-dev libgl1-mesa-dev libglu1-mesa-dev \
+            libsm6 libxtst6 xvfb
+
+      - name: Install Python dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          python -m pip install --upgrade pip setuptools wheel
+          # PyPI has no Linux wxPython wheels; use the official extras index for Ubuntu 22.04.
+          # --only-binary stops pip from falling back to a (very slow, usually failing) source build.
+          pip install --only-binary=wxPython \
+            -f https://extras.wxpython.org/wxPython4/extras/linux/gtk3/ubuntu-22.04 \
+            wxPython
+          pip install pyinstaller fonttools pillow ${{ env.OPTIONAL_PKGS }}
+
+      # ------------------------------------------------------------------ macOS
+      - name: Install Python dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          python -m pip install --upgrade pip setuptools wheel
+          pip install --only-binary=wxPython wxPython
+          pip install pyinstaller fonttools pillow ${{ env.OPTIONAL_PKGS }}
+
+      - name: Create macOS icon (.icns)
+        if: runner.os == 'macOS'
+        run: |
+          if [ -f icons/app.png ]; then
+            python -c "from PIL import Image; Image.open('icons/app.png').convert('RGBA').resize((1024,1024)).save('icons/app.icns')"
+            ls -la icons/app.icns
+          else
+            echo "::warning::icons/app.png not found - building without a custom app icon"
+          fi
+
+      # ------------------------------------------------------------------ verify deps
+      - name: Verify dependencies are importable
+        shell: bash
+        run: |
+          python - << 'PY'
+          import importlib, sys
+          required = ["wx", "wx.adv", "wx.html", "fontTools", "PIL", "PyInstaller"]
+          optional = ["spylls", "cryptography", "pdfplumber", "pypdf", "pyttsx3"]
+          failed = []
+          for name in required + optional:
+              try:
+                  importlib.import_module(name)
+                  print(f"ok       {name}")
+              except Exception as e:
+                  print(f"MISSING  {name}: {e}")
+                  failed.append(name)
+          import wx
+          print("wxPython", wx.version())
+          if failed:
+              sys.exit("Missing packages: " + ", ".join(failed))
+          PY
+
+      # ------------------------------------------------------------------ build
+      - name: Build with PyInstaller
+        run: pyinstaller --noconfirm --clean neophron.spec
+
+      - name: Verify build output (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Get-ChildItem dist
+          if (-not (Test-Path "dist\$env:APP_NAME.exe")) {
+            Write-Host "::error::dist\$env:APP_NAME.exe was not produced"
+            exit 1
+          }
+
+      - name: Verify build output (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          ls -la dist
+          test -f "dist/${APP_NAME}" || { echo "::error::dist/${APP_NAME} was not produced"; exit 1; }
+          chmod +x "dist/${APP_NAME}"
+
+      - name: Ad-hoc sign and verify build output (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          ls -la dist
+          test -d "dist/${APP_NAME}.app" || { echo "::error::dist/${APP_NAME}.app was not produced"; exit 1; }
+          # Ad-hoc signature (no Apple Developer account needed). Apple Silicon refuses to run unsigned code.
+          codesign --force --deep --sign - "dist/${APP_NAME}.app"
+          codesign --verify --deep --verbose=2 "dist/${APP_NAME}.app"
+
+      # ------------------------------------------------------------------ smoke test
+      # Launch the built app and make sure it is still running after 20 seconds
+      # (a crash on startup - missing module, bad resource path - fails the job).
+      - name: Smoke test (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath "dist\$env:APP_NAME.exe" -PassThru `
+                 -RedirectStandardOutput smoke.out -RedirectStandardError smoke.err
+          Start-Sleep -Seconds 20
+          if (-not $p.HasExited) {
+            Write-Host "App is running after 20s - OK"
+            taskkill /T /F /PID $p.Id | Out-Null
+          } else {
+            Write-Host "::error::App exited early with code $($p.ExitCode)"
+            Get-Content smoke.out, smoke.err -ErrorAction SilentlyContinue
+            exit 1
+          }
+
+      - name: Smoke test (Linux, headless X server)
+        if: runner.os == 'Linux'
+        run: |
+          xvfb-run -a "dist/${APP_NAME}" > smoke.log 2>&1 &
+          pid=$!
+          sleep 20
+          if kill -0 "$pid" 2>/dev/null; then
+            echo "App is running after 20s - OK"
+            pkill -f "dist/${APP_NAME}" || true
+            kill "$pid" 2>/dev/null || true
+          else
+            wait "$pid" && code=0 || code=$?
+            echo "::error::App exited early with code $code"
+            cat smoke.log
+            exit 1
+          fi
+
+      - name: Smoke test (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          "dist/${APP_NAME}.app/Contents/MacOS/${APP_NAME}" > smoke.log 2>&1 &
+          pid=$!
+          sleep 20
+          if kill -0 "$pid" 2>/dev/null; then
+            echo "App is running after 20s - OK"
+            kill "$pid" 2>/dev/null || true
+          else
+            wait "$pid" && code=0 || code=$?
+            echo "::error::App exited early with code $code"
+            cat smoke.log
+            exit 1
+          fi
+
+      # ------------------------------------------------------------------ package
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Copy-Item "dist\$env:APP_NAME.exe" "${{ matrix.archive }}"
+
+      - name: Package (Linux)
+        if: runner.os == 'Linux'
+        run: tar -czf "${{ matrix.archive }}" -C dist "${APP_NAME}"
+
+      - name: Package (macOS)
+        if: runner.os == 'macOS'
+        run: ditto -c -k --sequesterRsrc --keepParent "dist/${APP_NAME}.app" "${{ matrix.archive }}"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.archive }}
+          path: ${{ matrix.archive }}
+          if-no-files-found: error
+          retention-days: 30
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-files
+          merge-multiple: true
+
+      - name: List files
+        run: ls -la release-files
+
+      - name: Create release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-files/*
+          generate_release_notes: true
